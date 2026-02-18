@@ -1,0 +1,547 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Shopify Taxonomy Dropdowns + Attributes + Per-Depth Export</title>
+  <style>
+    body { font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif; padding: 20px; }
+    .row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin-bottom: 12px; }
+    label { font-weight: 600; }
+    select { padding: 8px; min-width: 420px; }
+    button { padding: 8px 12px; cursor: pointer; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .levels { display: grid; gap: 14px; margin-top: 16px; }
+    .levelRow { display: grid; gap: 8px; padding: 10px; border-radius: 10px; background: #f7f7f7; }
+    .levelTop { display: flex; gap: 10px; align-items: end; flex-wrap: wrap; }
+    .level { display: grid; gap: 6px; }
+    .muted { color: #555; font-size: 14px; }
+    .status { padding: 10px 12px; border-radius: 8px; background: #f6f6f6; margin: 12px 0; white-space: pre-wrap; }
+    .status.ok { background: #eef9f0; }
+    .status.err { background: #ffecec; }
+    pre { background: #f6f6f6; padding: 12px; overflow: auto; border-radius: 8px; }
+    code { background: #f0f0f0; padding: 2px 6px; border-radius: 6px; }
+
+    .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; background: #e9e9e9; font-size: 12px; margin-left: 8px; }
+    .grid2 { display: grid; gap: 10px; grid-template-columns: 1fr; }
+    .card { background: white; border-radius: 10px; padding: 10px; }
+    .card h4 { margin: 0 0 6px; font-size: 14px; }
+    .attr { padding: 6px 0; border-top: 1px solid #eee; }
+    .attr:first-child { border-top: none; }
+    .attr .name { font-weight: 600; }
+    .attr .handle { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace; font-size: 12px; color: #444; }
+    .small { font-size: 13px; color: #333; }
+  </style>
+</head>
+
+<body>
+  <h1>Shopify Taxonomy Dropdowns (New Format)</h1>
+
+  <--
+  <div class="row">
+    <label for="file">Choose taxonomy JSON:</label>
+    <input id="file" type="file" accept="application/json,.json,.txt" />
+    <button id="clear" type="button">Clear</button>
+  </div> 
+  -->
+  <div class="row">
+    <label for="apiUrl">Taxonomy URL:</label>
+    <input id="apiUrl"
+          style="min-width:500px;padding:8px"
+          value="https://yourdomain.com/data/taxonomy.json" />
+    <button id="loadApi" type="button">Load Taxonomy</button>
+  </div>
+
+  <div class="muted">
+    Supports the new Shopify structure where the file contains an object with:
+    <code>{ name, prefix, categories: [ { id, level, parent_id, attributes:[], children:[{id,name}], ... } ] }</code>
+  </div>
+
+  <div id="status" class="status">Select a file to begin.</div>
+
+  <h3>Detected sample (first matched category)</h3>
+  <pre id="sample">-</pre>
+
+  <div id="levels" class="levels"></div>
+
+  <h3>Selected path</h3>
+  <pre id="selectedPath">-</pre>
+
+  <script>
+    const fileInput = document.getElementById("file");
+    const levelsEl = document.getElementById("levels");
+    const selectedPathEl = document.getElementById("selectedPath");
+    const sampleEl = document.getElementById("sample");
+    const statusEl = document.getElementById("status");
+    const clearBtn = document.getElementById("clear");
+    const apiUrlEl = document.getElementById("apiUrl");
+    const loadApiBtn = document.getElementById("loadApi");
+    
+    // State
+    let currentPath = [];         // selected node per depth
+    let categoryById = new Map(); // id -> full category object
+    let roots = [];               // full root category objects (level 0)
+    let sourceCategoryCount = 0;
+
+    function setStatus(msg, type) {
+      statusEl.textContent = msg;
+      statusEl.className = "status" + (type ? (" " + type) : "");
+    }
+
+    function resetUI() {
+      currentPath = [];
+      categoryById = new Map();
+      roots = [];
+      sourceCategoryCount = 0;
+      levelsEl.innerHTML = "";
+      selectedPathEl.textContent = "-";
+      sampleEl.textContent = "-";
+    }
+
+    clearBtn.addEventListener("click", () => {
+      fileInput.value = "";
+      resetUI();
+      setStatus("Select a file to begin.", "");
+    });
+
+  loadApiBtn.addEventListener("click", async () => {
+    const url = apiUrlEl.value.trim();
+    if (!url) return;
+
+    resetUI();
+    setStatus(`Fetching ${url} ...`, "");
+
+    try {
+      const res = await fetch(url, {
+        method: "GET",
+        headers: {
+          "Accept": "application/json"
+        }
+      });
+
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status} ${res.statusText}`);
+      }
+
+      const json = await res.json();
+
+      processTaxonomyJson(json);  // <-- reuse logic
+
+    } catch (err) {
+      console.error(err);
+      setStatus(`Fetch failed: ${err.message}`, "err");
+    }
+  });
+
+    /*fileInput.addEventListener("change", async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+
+      resetUI();
+      setStatus(`Reading: ${file.name} (${Math.round(file.size/1024)} KB) ...`, "");
+
+      try {
+        const text = await file.text();
+        const cleanText = text.replace(/^\uFEFF/, "");
+        let json;
+
+        try { json = JSON.parse(cleanText); }
+        catch {
+          throw new Error("JSON.parse failed. File might be JSONL or invalid JSON.");
+        }
+
+        // 1) Extract categories array (prefer json.categories; fallback: search)
+        const categories = extractCategoriesArray(json);
+        if (!categories?.length) throw new Error("Could not find a non-empty categories array in the JSON.");
+
+        sourceCategoryCount = categories.length;
+
+        // Show a sample
+        sampleEl.textContent = JSON.stringify(categories[0], null, 2);
+
+        // 2) Index all categories by ID
+        for (const c of categories) {
+          if (c?.id) categoryById.set(c.id, c);
+        }
+
+        // 3) Determine roots (level 0 OR parent_id == null)
+        roots = categories.filter(c => (c?.level === 0) || (c?.parent_id == null));
+        roots.sort((a, b) => String(a.name).localeCompare(String(b.name)));
+
+        if (!roots.length) throw new Error("Found categories but no roots (level 0 / parent_id null).");
+
+        // 4) Render depth 0 dropdown
+        renderLevel(0, roots);
+
+        setStatus(
+          `Loaded ${sourceCategoryCount} categories.\nRoots: ${roots.length}.`,
+          "ok"
+        );
+      } catch (err) {
+        console.error(err);
+        setStatus(String(err.message || err), "err");
+      }
+    });*/
+
+
+    function processTaxonomyJson(json) {
+      resetUI();
+
+      const categories = extractCategoriesArray(json);
+      if (!categories?.length) {
+        setStatus("Could not find categories array in JSON.", "err");
+        return;
+      }
+
+      sourceCategoryCount = categories.length;
+      sampleEl.textContent = JSON.stringify(categories[0], null, 2);
+
+      // Build ID index
+      categoryById = new Map();
+      for (const c of categories) {
+        if (c?.id) categoryById.set(c.id, c);
+      }
+
+      // Determine roots
+      roots = categories.filter(c =>
+        (c?.level === 0) || (c?.parent_id == null)
+      );
+
+      roots.sort((a, b) => String(a.name).localeCompare(String(b.name)));
+
+      renderLevel(0, roots);
+
+      setStatus(
+        `Loaded ${sourceCategoryCount} categories from server.`,
+        "ok"
+      );
+    }
+
+    /**
+     * Extract ALL categories arrays and merge them.
+     * Supports:
+     * - root.categories as an array
+     * - root being an array of groups, each with .categories
+     * - nested wrappers (recursively) containing multiple "categories" arrays
+     */
+    function extractCategoriesArray(root) {
+      const all = [];
+      const seenObjs = new Set();
+
+      function looksLikeCategoriesArray(arr) {
+        if (!Array.isArray(arr) || arr.length === 0) return false;
+        const sample = arr.slice(0, Math.min(10, arr.length));
+        const ok = sample.filter(x => x && typeof x === "object" && ("id" in x) && ("level" in x)).length;
+        return ok >= Math.max(1, Math.floor(sample.length * 0.6));
+      }
+
+      function addArray(arr) {
+        if (looksLikeCategoriesArray(arr)) all.push(...arr);
+      }
+
+      function walk(node) {
+        if (!node || typeof node !== "object") return;
+        if (seenObjs.has(node)) return;
+        seenObjs.add(node);
+
+        if (Array.isArray(node)) {
+          // Special case: array of groups with .categories
+          for (const el of node) {
+            if (el?.categories && Array.isArray(el.categories)) addArray(el.categories);
+            walk(el);
+          }
+          return;
+        }
+
+        // Direct .categories
+        if (node.categories && Array.isArray(node.categories)) addArray(node.categories);
+
+        // Recurse into all properties
+        for (const v of Object.values(node)) walk(v);
+      }
+
+      walk(root);
+
+      // Deduplicate by category id (because merged arrays can overlap)
+      const byId = new Map();
+      for (const c of all) {
+        if (c?.id) byId.set(c.id, c);
+      }
+
+      return Array.from(byId.values());
+    }
+
+
+    /**
+     * For a selected category object, resolve its children stubs into full category objects.
+     * Your format stores children as [{id,name}] only, so we expand by looking up id in categoryById.
+     */
+    function getChildrenFull(category) {
+      const stubs = category?.children || [];
+      const full = [];
+
+      for (const ch of stubs) {
+        const fullCat = ch?.id ? categoryById.get(ch.id) : null;
+        if (fullCat) full.push(fullCat);
+        else if (ch?.id || ch?.name) {
+          // fallback if full object missing
+          full.push({
+            id: ch.id ?? null,
+            name: ch.name ?? "(unknown)",
+            level: (category.level ?? 0) + 1,
+            parent_id: category.id ?? null,
+            attributes: [],
+            children: [],
+            ancestors: []
+          });
+        }
+      }
+
+      full.sort((a, b) => String(a.name).localeCompare(String(b.name)));
+      return full;
+    }
+
+    /**
+     * Render one dropdown row for a given depth.
+     * Adds:
+     * - Download from here button (exports subtree rooted at selection for THIS depth)
+     * - Attributes panel for the selected node at THIS depth
+     */
+    function renderLevel(depth, nodes) {
+      // Remove any existing levels >= this depth
+      for (const el of Array.from(levelsEl.querySelectorAll("[data-depth]"))) {
+        const d = Number(el.getAttribute("data-depth"));
+        if (d >= depth) el.remove();
+      }
+
+      if (!nodes || nodes.length === 0) return;
+
+      const row = document.createElement("div");
+      row.className = "levelRow";
+      row.setAttribute("data-depth", String(depth));
+
+      const top = document.createElement("div");
+      top.className = "levelTop";
+
+      const wrapper = document.createElement("div");
+      wrapper.className = "level";
+
+      const label = document.createElement("label");
+      label.textContent = `Level ${depth}`;
+
+      const select = document.createElement("select");
+      select.innerHTML =
+        `<option value="">-- Select --</option>` +
+        nodes.map(n => {
+          const attrCount = (n.attributes || []).length;
+          const badge = attrCount ? ` (${attrCount} attrs)` : "";
+          return `<option value="${escapeHtml(n.id)}">${escapeHtml(n.name + badge)}</option>`;
+        }).join("");
+
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.textContent = "Download from here";
+      btn.disabled = true;
+
+      const hint = document.createElement("div");
+      hint.className = "muted";
+      hint.textContent = "Select a category to enable export.";
+
+      // Detail area for attributes/metadata
+      const details = document.createElement("div");
+      details.className = "grid2";
+
+      btn.addEventListener("click", () => {
+        const node = currentPath[depth];
+        if (!node) return;
+
+        const payload = {
+          source: "shopify-taxonomy-new-format",
+          exported_at: new Date().toISOString(),
+          total_categories_in_source_file: sourceCategoryCount,
+          export_from_level: depth,
+          selected: summarizeCategory(node),
+          subtree: serializeSubtree(node)
+        };
+
+        const safeName = (node.name || "taxonomy")
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, "-")
+          .replace(/^-+|-+$/g, "");
+
+        downloadJson(payload, `taxonomy-${safeName || "export"}-from-level-${depth}.json`);
+      });
+
+      select.addEventListener("change", () => {
+        const selectedId = select.value;
+
+        // truncate path at this depth
+        currentPath = currentPath.slice(0, depth);
+
+        // remove deeper levels
+        for (const el of Array.from(levelsEl.querySelectorAll("[data-depth]"))) {
+          const d = Number(el.getAttribute("data-depth"));
+          if (d > depth) el.remove();
+        }
+
+        // reset button + details
+        btn.disabled = true;
+        hint.textContent = "Select a category to enable export.";
+        details.innerHTML = "";
+
+        if (!selectedId) {
+          updateSelectedPath();
+          return;
+        }
+
+        const node = nodes.find(n => n.id === selectedId);
+        currentPath[depth] = node;
+
+        btn.disabled = false;
+        hint.textContent = `Exports subtree starting at “${node.name}”.`;
+
+        // Render details for this node (attributes + basic info)
+        renderDetails(details, node);
+
+        updateSelectedPath();
+
+        // render next level based on resolved full children
+        const children = getChildrenFull(node);
+        if (children.length) renderLevel(depth + 1, children);
+      });
+
+      wrapper.appendChild(label);
+      wrapper.appendChild(select);
+
+      top.appendChild(wrapper);
+      top.appendChild(btn);
+      top.appendChild(hint);
+
+      row.appendChild(top);
+      row.appendChild(details);
+
+      levelsEl.appendChild(row);
+    }
+
+    function renderDetails(container, category) {
+      const info = document.createElement("div");
+      info.className = "card";
+      info.innerHTML = `
+        <h4>Category info</h4>
+        <div class="small"><b>Name:</b> ${escapeHtml(category.name ?? "")}</div>
+        <div class="small"><b>ID:</b> ${escapeHtml(category.id ?? "")}</div>
+        <div class="small"><b>Level:</b> ${escapeHtml(String(category.level ?? ""))}</div>
+        <div class="small"><b>Full name:</b> ${escapeHtml(category.full_name ?? "")}</div>
+        <div class="small"><b>Parent:</b> ${escapeHtml(category.parent_id ?? "null")}</div>
+        <div class="small"><b>Children:</b> ${(category.children || []).length}</div>
+      `;
+
+      const attrs = document.createElement("div");
+      attrs.className = "card";
+
+      const list = (category.attributes || []);
+      attrs.innerHTML = `<h4>Attributes <span class="pill">${list.length}</span></h4>`;
+
+      if (!list.length) {
+        attrs.innerHTML += `<div class="muted">No attributes for this category.</div>`;
+      } else {
+        for (const a of list) {
+          const div = document.createElement("div");
+          div.className = "attr";
+          div.innerHTML = `
+            <div class="name">${escapeHtml(a.name ?? "(unnamed)")}</div>
+            <div class="handle">${escapeHtml(a.handle ?? "")}</div>
+            <div class="muted">${escapeHtml(a.description ?? "")}</div>
+          `;
+          attrs.appendChild(div);
+        }
+      }
+
+      container.appendChild(info);
+      container.appendChild(attrs);
+    }
+
+    function updateSelectedPath() {
+      if (!currentPath.length) {
+        selectedPathEl.textContent = "-";
+        return;
+      }
+      selectedPathEl.textContent = JSON.stringify(
+        currentPath.filter(Boolean).map(summarizeCategory),
+        null,
+        2
+      );
+    }
+
+    function summarizeCategory(c) {
+      return {
+        id: c.id ?? null,
+        level: c.level ?? null,
+        name: c.name ?? null,
+        full_name: c.full_name ?? null,
+        parent_id: c.parent_id ?? null,
+        attribute_count: (c.attributes || []).length,
+        child_count: (c.children || []).length
+      };
+    }
+
+    /**
+     * serializeSubtree(rootCategory)
+     * Exports a full expanded subtree:
+     * - root category includes its own fields and its full children (recursively)
+     * - children are expanded using categoryById so the export contains the real nodes
+     */
+    function serializeSubtree(rootCategory) {
+      const visited = new Set();
+
+      function serializeNode(c) {
+        if (!c?.id) return null;
+
+        // prevent infinite loops just in case
+        if (visited.has(c.id)) {
+          return { id: c.id, name: c.name, loop: true };
+        }
+        visited.add(c.id);
+
+        const childrenFull = getChildrenFull(c).map(serializeNode).filter(Boolean);
+
+        return {
+          id: c.id ?? null,
+          level: c.level ?? null,
+          name: c.name ?? null,
+          full_name: c.full_name ?? null,
+          parent_id: c.parent_id ?? null,
+          ancestors: c.ancestors ?? [],
+          attributes: c.attributes ?? [],
+          children: childrenFull
+        };
+      }
+
+      return serializeNode(rootCategory);
+    }
+
+    function downloadJson(obj, filename) {
+      const blob = new Blob([JSON.stringify(obj, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+
+      URL.revokeObjectURL(url);
+    }
+
+    function escapeHtml(str) {
+      return String(str)
+        .replaceAll("&", "&amp;")
+        .replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;")
+        .replaceAll('"', "&quot;")
+        .replaceAll("'", "&#039;");
+    }
+  </script>
+</body>
+</html>
